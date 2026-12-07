@@ -60,6 +60,14 @@ export interface StoredRun {
   readAt?: string;
   sourceCommit?: string;
   definitionFingerprint?: string;
+  notifiedAt?: string;
+  noticeAttempts?: number;
+  noticeError?: string;
+}
+
+export interface ResultNoticeClaim {
+  claimId: string;
+  runs: (StoredRun & { jobSlug: string })[];
 }
 
 interface JobRow {
@@ -104,7 +112,13 @@ interface RunRow {
   read_at: string | null;
   source_commit: string | null;
   definition_fingerprint: string | null;
+  notified_at?: string | null;
+  notice_attempts?: number | null;
+  notice_error?: string | null;
 }
+
+const terminalRunStatuses =
+  "('succeeded','failed','blocked','cancelled','interrupted','outcome_unknown')";
 
 function digest(value: string) {
   return createHash("sha256").update(value).digest("hex");
@@ -159,6 +173,9 @@ function runFromRow(row: RunRow): StoredRun {
     ...(row.definition_fingerprint
       ? { definitionFingerprint: row.definition_fingerprint }
       : {}),
+    ...(row.notified_at ? { notifiedAt: row.notified_at } : {}),
+    ...(row.notice_attempts ? { noticeAttempts: row.notice_attempts } : {}),
+    ...(row.notice_error ? { noticeError: row.notice_error } : {}),
   };
 }
 
@@ -258,6 +275,19 @@ export class JobsStore {
     }
     if (!runColumns.has("definition_fingerprint")) {
       database.exec("ALTER TABLE job_runs ADD COLUMN definition_fingerprint TEXT");
+    }
+    for (const [column, type] of [
+      ["notified_at", "TEXT"],
+      ["notice_claim", "TEXT"],
+      ["notice_claim_session", "TEXT"],
+      ["notice_claim_expires_at", "TEXT"],
+      ["notice_attempts", "INTEGER NOT NULL DEFAULT 0"],
+      ["notice_error", "TEXT"],
+      ["notice_retry_at", "TEXT"],
+    ] as const) {
+      if (!runColumns.has(column)) {
+        database.exec(`ALTER TABLE job_runs ADD COLUMN ${column} ${type}`);
+      }
     }
     return new JobsStore(root, database);
   }
@@ -510,10 +540,117 @@ export class JobsStore {
       SELECT r.* FROM job_runs r
       JOIN jobs j ON j.uid=r.job_uid
       WHERE j.owner_binding_id=? AND r.read_at IS NULL
-        AND r.status IN ('succeeded','failed','blocked','cancelled','interrupted','outcome_unknown')
+        AND r.status IN ${terminalRunStatuses}
       ORDER BY r.completed_at DESC LIMIT 20
     `).all(ownerBindingId) as unknown as RunRow[];
     return rows.map(runFromRow);
+  }
+
+  claimResultNotices(options: {
+    ownerBindingId: string;
+    sessionId: string;
+    now: Date;
+    claimMs: number;
+    hostGraceMs: number;
+    maximumAgeMs: number;
+    limit: number;
+  }): ResultNoticeClaim | undefined {
+    const now = options.now.toISOString();
+    const claimId = randomUUID();
+    this.database.exec("BEGIN IMMEDIATE");
+    try {
+      const rows = this.database.prepare(`
+        SELECT r.*, j.slug AS job_slug FROM job_runs r
+        JOIN jobs j ON j.uid=r.job_uid
+        WHERE j.owner_binding_id=? AND j.backend='local' AND r.backend='local'
+          AND r.status IN ${terminalRunStatuses}
+          AND r.read_at IS NULL AND r.notified_at IS NULL
+          AND r.completed_at IS NOT NULL AND r.completed_at>=?
+          AND (r.notice_claim IS NULL OR r.notice_claim_expires_at<=?)
+          AND (r.notice_retry_at IS NULL OR r.notice_retry_at<=?)
+          AND (r.host_session_id=? OR r.host_session_id IS NULL OR r.completed_at<=?)
+        ORDER BY r.completed_at LIMIT ?
+      `).all(
+        options.ownerBindingId,
+        new Date(options.now.getTime() - options.maximumAgeMs).toISOString(),
+        now,
+        now,
+        options.sessionId,
+        new Date(options.now.getTime() - options.hostGraceMs).toISOString(),
+        options.limit,
+      ) as unknown as (RunRow & { job_slug: string })[];
+      if (!rows.length) {
+        this.database.exec("COMMIT");
+        return undefined;
+      }
+      const claim = this.database.prepare(`
+        UPDATE job_runs SET notice_claim=?,notice_claim_session=?,notice_claim_expires_at=?
+        WHERE run_id=?
+      `);
+      const expiresAt = new Date(options.now.getTime() + options.claimMs).toISOString();
+      for (const row of rows) {
+        claim.run(claimId, options.sessionId, expiresAt, row.run_id);
+      }
+      this.database.exec("COMMIT");
+      return {
+        claimId,
+        runs: rows.map((row) => ({ ...runFromRow(row), jobSlug: row.job_slug })),
+      };
+    } catch (error) {
+      this.database.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  renewResultNotices(claimId: string, expiresAt: string) {
+    return this.database.prepare(`
+      UPDATE job_runs SET notice_claim_expires_at=?
+      WHERE notice_claim=? AND notified_at IS NULL
+    `).run(expiresAt, claimId).changes;
+  }
+
+  completeResultNotices(claimId: string, readRunIds: string[], now = new Date()) {
+    const at = now.toISOString();
+    this.database.exec("BEGIN IMMEDIATE");
+    try {
+      const read = this.database.prepare(`
+        UPDATE job_runs SET read_at=COALESCE(read_at,?) WHERE run_id=? AND notice_claim=?
+      `);
+      for (const runId of readRunIds) read.run(at, runId, claimId);
+      const changes = this.database.prepare(`
+        UPDATE job_runs SET notified_at=?,notice_claim=NULL,notice_claim_session=NULL,
+          notice_claim_expires_at=NULL,notice_error=NULL,notice_retry_at=NULL
+        WHERE notice_claim=?
+      `).run(at, claimId).changes;
+      this.database.exec("COMMIT");
+      return changes;
+    } catch (error) {
+      this.database.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  releaseResultNotices(claimId: string, errorCode: string, now = new Date()) {
+    const rows = this.database.prepare(
+      "SELECT run_id,notice_attempts FROM job_runs WHERE notice_claim=?",
+    ).all(claimId) as { run_id: string; notice_attempts: number }[];
+    const release = this.database.prepare(`
+      UPDATE job_runs SET notice_claim=NULL,notice_claim_session=NULL,
+        notice_claim_expires_at=NULL,notice_attempts=?,notice_error=?,notice_retry_at=?
+      WHERE run_id=? AND notice_claim=?
+    `);
+    for (const row of rows) {
+      const attempts = row.notice_attempts + 1;
+      const delay = Math.min(30 * 60_000, 30_000 * 2 ** (attempts - 1));
+      release.run(
+        attempts,
+        errorCode,
+        new Date(now.getTime() + delay).toISOString(),
+        row.run_id,
+        claimId,
+      );
+    }
+    return rows.length;
   }
 
   inventoryVersion(ownerBindingId: string) {

@@ -28,6 +28,21 @@ non-empty output. Native agents that finish a turn in the multi-turn `idle`
 state are reconciled immediately: their latest response becomes the run result,
 or the run fails with `REQUIRED_OUTPUT_MISSING` when no response was produced.
 
+## Result delivery
+
+Finished runs (succeeded, failed, blocked, cancelled, or interrupted) are
+queued into the owning agent's conversation without another user prompt. Busy
+conversations receive the report after the current turn; other agents receive
+nothing. The hosting session gets the first chance; another session for the
+same agent picks the report up after two minutes or after a restart.
+
+Each run is claimed atomically, so concurrent sessions do not duplicate it.
+A run is marked delivered (and read, unless its report was truncated) only
+after the agent replies. Failed sends are released and retried with backoff;
+the jobs inventory shows the failure until delivery succeeds. Automatic
+delivery covers runs from the last 24 hours and never reruns a job; older
+unread results stay available through `pinocchio_jobs`.
+
 ## Preview and publish
 
 An enrolled agent uses the unified `pinocchio_jobs` tool with
