@@ -26,6 +26,7 @@ import { z } from "zod";
 import { BroadcastListener, BROADCAST_HEARTBEAT_MS, broadcastCode, broadcastRuntimeVersion } from "./broadcast.js";
 import { JobsStore } from "./jobs-store.js";
 import { LocalJobs } from "./local-jobs.js";
+import type { LocalResultNotice } from "./local-jobs.js";
 
 const configRoot = configRootPath();
 const loadedRuntime = await broadcastRuntimeVersion();
@@ -71,6 +72,10 @@ let cloudInventoryRefresh: Promise<void> | undefined;
 let cloudInventoryRefreshOwner = "";
 let cloudInventoryRefreshGeneration = 0;
 const CLOUD_RESULT_DISPLAY_PROMPT = "Pinocchio found new cloud job results";
+const LOCAL_RESULT_DISPLAY_PROMPT = "Pinocchio local job finished";
+let pendingLocalResults: LocalResultNotice | undefined;
+let checkingLocalResults = false;
+let awaitingNoticeReply: "cloud" | "local" | undefined;
 let cloudStatus: Awaited<ReturnType<typeof import("./cloud-jobs.js").checkOwnerCloudJobDrift>> | {
   status: "unavailable"; code: string;
 } | undefined;
@@ -415,7 +420,7 @@ for (const name of ["subagent.completed", "subagent.failed"] as const) {
     if (event.agentId) {
       void localJobs?.reconcile(event.agentId).catch(() => {
         process.stderr.write("Pinocchio: LOCAL_JOB_RECONCILE_FAILED\n");
-      });
+      }).then(() => queueLocalResultNotices());
       releaseSubagentOwner(event.agentId);
     }
   });
@@ -587,9 +592,67 @@ async function queueCloudResultNotices() {
     checkingCloudResults = false;
   }
 }
+function completeLocalResultNotice(notice: LocalResultNotice) {
+  if (pendingLocalResults !== notice) return;
+  pendingLocalResults = undefined;
+  localJobs?.completeResultNotices(notice);
+}
+async function queueLocalResultNotices() {
+  if (!session || !localJobs || checkingLocalResults || pendingLocalResults) return;
+  checkingLocalResults = true;
+  let notice: LocalResultNotice | undefined;
+  let renewal: NodeJS.Timeout | undefined;
+  try {
+    const activeSession = session;
+    const jobs = localJobs;
+    const owner = await conversationOwner(
+      configRoot,
+      await activeSession.rpc.agent.getCurrent(),
+    );
+    if (!owner) return;
+    notice = jobs.claimResultNotices(owner.reference);
+    if (!notice) return;
+    const claimed = notice;
+    pendingLocalResults = claimed;
+    renewal = setInterval(() => {
+      if (pendingLocalResults === claimed) jobs.renewResultNotices(claimed);
+    }, 60_000);
+    renewal.unref();
+    await activeSession.rpc.send({
+      prompt: claimed.prompt,
+      displayPrompt: LOCAL_RESULT_DISPLAY_PROMPT,
+      mode: "enqueue",
+      billable: false,
+      wait: true,
+    });
+    completeLocalResultNotice(claimed);
+  } catch (error) {
+    if (notice && pendingLocalResults === notice) {
+      pendingLocalResults = undefined;
+      if (awaitingNoticeReply === "local") awaitingNoticeReply = undefined;
+      try {
+        localJobs?.releaseResultNotices(
+          notice,
+          isRecord(error) && typeof error.code === "string"
+            ? error.code
+            : "LOCAL_RESULT_NOTICE_SEND_FAILED",
+        );
+      } catch {}
+    }
+    process.stderr.write("Pinocchio: LOCAL_RESULT_NOTICE_UNAVAILABLE\n");
+  } finally {
+    if (renewal) clearInterval(renewal);
+    checkingLocalResults = false;
+  }
+}
+const localResultTimer = setInterval(() => {
+  void queueLocalResultNotices();
+}, 30_000);
+localResultTimer.unref();
 const cloudResultStartupTimers = [1_000, 5_000].map((delay) => {
   const timer = setTimeout(() => {
     void queueCloudResultNotices();
+    void queueLocalResultNotices();
   }, delay);
   timer.unref();
   return timer;
@@ -607,7 +670,17 @@ for (const role of ["user", "assistant"] as const) {
     if (event.type === "user.message" && (event.data.source || event.data.isAutopilotContinuation)) return;
     if (role === "assistant" && skipNextAssistantCapture) {
       skipNextAssistantCapture = false;
-      if (pendingCloudResults) {
+      const reply = awaitingNoticeReply;
+      awaitingNoticeReply = undefined;
+      if (reply === "local") {
+        if (pendingLocalResults) {
+          try {
+            completeLocalResultNotice(pendingLocalResults);
+          } catch {
+            process.stderr.write("Pinocchio: LOCAL_RESULT_NOTICE_UNAVAILABLE\n");
+          }
+        }
+      } else if (pendingCloudResults) {
         void completeCloudResultNotice(pendingCloudResults).catch(() => {
           process.stderr.write("Pinocchio: CLOUD_RESULT_NOTICE_UNAVAILABLE\n");
         });
@@ -615,10 +688,14 @@ for (const role of ["user", "assistant"] as const) {
       return;
     }
     if (event.type === "user.message") {
-      const automaticNotice = event.data.delivery === "idle" &&
+      const cloudNotice = event.data.delivery === "idle" &&
         event.data.content === CLOUD_RESULT_DISPLAY_PROMPT;
-      skipNextAssistantCapture = automaticNotice;
-      if (automaticNotice) return;
+      const localNotice = event.data.delivery !== "steering" &&
+        event.data.content === LOCAL_RESULT_DISPLAY_PROMPT &&
+        pendingLocalResults !== undefined;
+      skipNextAssistantCapture = cloudNotice || localNotice;
+      awaitingNoticeReply = cloudNotice ? "cloud" : localNotice ? "local" : undefined;
+      if (skipNextAssistantCapture) return;
     }
     if (queued >= 32) {
       captureFailure = true; process.stderr.write("Pinocchio: CONVERSATION_QUEUE_FULL\n"); return;
@@ -663,6 +740,13 @@ process.once("SIGTERM", () => {
   stopCloudMonitor();
   for (const timer of cloudResultStartupTimers) clearTimeout(timer);
   clearInterval(cloudResultTimer);
+  clearInterval(localResultTimer);
+  if (pendingLocalResults) {
+    try {
+      localJobs?.releaseResultNotices(pendingLocalResults, "OWNER_SESSION_CLOSED");
+    } catch {}
+    pendingLocalResults = undefined;
+  }
   const deadline = setTimeout(() => {
     process.stderr.write("Pinocchio: CONTEXT_DETACH_DEADLINE\n");
     process.exit(1);

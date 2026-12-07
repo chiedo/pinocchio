@@ -24,7 +24,11 @@ import type {
   GitHubJobSource,
   ResolvedRepositoryJob,
 } from "../src/local-job-sources.js";
-import { LocalJobs, nextCronOccurrence } from "../src/local-jobs.js";
+import {
+  formatLocalJobResultNotices,
+  LocalJobs,
+  nextCronOccurrence,
+} from "../src/local-jobs.js";
 import { JobsStore } from "../src/jobs-store.js";
 
 test("unified jobs input exposes local and cloud jobs", () => {
@@ -438,6 +442,105 @@ test("local jobs preview, publish and run through the native task API", async ()
       );
     } finally {
       await local.close();
+      store.close();
+    }
+  } finally {
+    await rm(root, { recursive: true });
+  }
+});
+
+test("local result notices route to the owner once and retry after failures", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pinocchio-local-notices-"));
+  try {
+    const store = await JobsStore.open(join(root, ".copilot"));
+    try {
+      const putJob = (uid: string, owner: string) => store.putJob({
+        uid,
+        ownerBindingId: owner,
+        ownerFingerprint: "fingerprint",
+        ownerAgent: "agent",
+        ownerScope: "global",
+        slug: uid,
+        backend: "local",
+        revision: 1,
+        prompt: "Report.",
+        cron: "",
+        timezone: "UTC",
+        workingDirectory: "/tmp",
+        requiredTools: [],
+        timeoutMinutes: 30,
+        state: "enabled",
+        approvalFingerprint: "approval",
+        createdAt: "2026-12-07T10:00:00.000Z",
+        updatedAt: "2026-12-07T10:00:00.000Z",
+      })!;
+      const completedAt = "2026-12-07T11:20:00.000Z";
+      const finish = (
+        job: ReturnType<typeof putJob>,
+        key: string,
+        status: "succeeded" | "failed",
+        result?: string,
+      ) => {
+        const run = store.claimRun(job, key, "host-session")!;
+        return store.updateRun(run.runId, {
+          status,
+          completedAt,
+          ...(result ? { result } : {}),
+          ...(status === "failed" ? { errorCode: "LOCAL_JOB_FAILED" } : {}),
+        })!;
+      };
+      const owned = putJob("daily-report", "owner");
+      const unrelated = putJob("other-report", "other-owner");
+      const succeeded = finish(owned, "a", "succeeded", "## Report\n- shipped");
+      const failed = finish(owned, "b", "failed");
+      finish(unrelated, "c", "succeeded", "Not yours.");
+      const options = (sessionId: string, minutes: number) => ({
+        ownerBindingId: "owner",
+        sessionId,
+        now: new Date(Date.parse(completedAt) + minutes * 60_000),
+        claimMs: 5 * 60_000,
+        hostGraceMs: 2 * 60_000,
+        maximumAgeMs: 24 * 60 * 60_000,
+        limit: 5,
+      });
+
+      assert.equal(store.claimResultNotices(options("other-session", 1)), undefined);
+      const claim = store.claimResultNotices(options("host-session", 1));
+      assert.deepEqual(
+        claim?.runs.map((run) => run.runId),
+        [succeeded.runId, failed.runId],
+      );
+      assert.equal(store.claimResultNotices(options("host-session", 1)), undefined);
+      assert.equal(store.claimResultNotices(options("other-session", 3)), undefined);
+
+      const notice = formatLocalJobResultNotices(claim!);
+      assert.match(notice.prompt, /daily-report run .*: failed .*LOCAL_JOB_FAILED/);
+      assert.match(notice.prompt, /## Report\n- shipped/);
+      assert.match(notice.prompt, /keeping the format and sections the job requires/);
+      assert.doesNotMatch(notice.prompt, /Not yours/);
+
+      assert.equal(store.releaseResultNotices(claim!.claimId, "SEND_FAILED", options("x", 2).now), 2);
+      assert.equal(store.getRun(succeeded.runId)?.noticeError, "SEND_FAILED");
+      assert.equal(store.claimResultNotices(options("other-session", 2.2)), undefined);
+      const retry = store.claimResultNotices(options("other-session", 3));
+      assert.equal(retry?.runs.length, 2);
+
+      const recovered = store.claimResultNotices(options("host-session", 9));
+      assert.equal(recovered?.runs.length, 2);
+      assert.equal(
+        store.completeResultNotices(recovered!.claimId, [succeeded.runId]),
+        2,
+      );
+      assert.equal(store.completeResultNotices(retry!.claimId, []), 0);
+      assert.ok(store.getRun(succeeded.runId)?.notifiedAt);
+      assert.ok(store.getRun(succeeded.runId)?.readAt);
+      assert.equal(store.getRun(succeeded.runId)?.noticeError, undefined);
+      assert.equal(store.claimResultNotices(options("host-session", 20)), undefined);
+      assert.equal(store.claimResultNotices({
+        ...options("host-session", 20),
+        ownerBindingId: "other-owner",
+      })?.runs.length, 1);
+    } finally {
       store.close();
     }
   } finally {
