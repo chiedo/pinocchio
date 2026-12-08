@@ -4,14 +4,17 @@ import { CONTEXT_META, EXTENSION_MEMORY_SERVER, MEMORY_DEADLINE_MS, SAVE_TOOL, S
 import { conversationEnabled, recallConversation, redactConversation } from "./conversation-memory.js";
 import type { ConversationOwner } from "./conversation-memory.js";
 import { isRecallFollowup } from "./automatic-recall.js";
+import { recallSwitches, recordRecall } from "./recall-telemetry.js";
+import type { RecallStats } from "./recall-telemetry.js";
 
 export function createMemoryHooks(configRoot: string, onPrompt?: (input: {
-  prompt: string; sessionId: string; workingDirectory: string;
+  prompt: string; sessionId: string; workingDirectory: string; startedAt?: number; startMs?: number;
 }) => Promise<string | undefined>) {
   const worker = new MemoryWorker();
   let previousRecall: { key: string; prompts: string[] } | undefined;
   const hooks: SessionHooks = {
     async onUserPromptSubmitted(input, invocation) {
+      const startedAt = performance.now();
       try {
         await worker.call({
           action: "start", configRoot, root: invocation.sessionId, recipient: input.sessionId,
@@ -19,11 +22,20 @@ export function createMemoryHooks(configRoot: string, onPrompt?: (input: {
         });
       } catch {
         worker.close();
+        const switches = recallSwitches();
+        if (switches.telemetry) {
+          const ms = Math.round((performance.now() - startedAt) * 10) / 10;
+          void recordRecall(configRoot, {
+            at: new Date().toISOString(), ...(switches.tag ? { tag: switches.tag } : {}), agent: "", outcome: "error",
+            mode: "none", totalMs: ms, startMs: ms, queueMs: 0, ownerMs: 0, recallMs: 0, snippets: 0,
+            injectedChars: 0, records: [], prompt: redactConversation(input.prompt).slice(0, 160), previews: [],
+          });
+        }
         return { additionalContext: "Pinocchio memory context is unavailable. Continue without memory; do not claim a save." };
       }
       if (input.sessionId === invocation.sessionId && onPrompt) {
         try {
-          const additionalContext = await onPrompt(input);
+          const additionalContext = await onPrompt({ ...input, startedAt, startMs: performance.now() - startedAt });
           if (additionalContext) return { additionalContext };
         } catch {
           process.stderr.write("Pinocchio: CONVERSATION_RECALL_UNAVAILABLE\n");
@@ -51,13 +63,13 @@ export function createMemoryHooks(configRoot: string, onPrompt?: (input: {
     hooks,
     health: () => worker.call({ action: "health", configRoot }),
     resetRecall: () => { previousRecall = undefined; },
-    recall: async (owner: ConversationOwner, input: { sessionId: string; directory: string; prompt: string }) => {
+    recall: async (owner: ConversationOwner, input: { sessionId: string; directory: string; prompt: string }, stats?: RecallStats) => {
       if (!await conversationEnabled(owner.reference)) { previousRecall = undefined; return ""; }
       const key = JSON.stringify([input.sessionId, owner.reference.bindingId, input.directory]);
       const previousPrompts = previousRecall?.key === key ? previousRecall.prompts : [];
       const prompt = redactConversation(input.prompt).slice(0, 800);
       previousRecall = { key, prompts: [...(isRecallFollowup(prompt) ? previousPrompts : []), prompt].slice(-2) };
-      return recallConversation(worker, owner, { ...input, previousPrompts });
+      return recallConversation(worker, owner, { ...input, previousPrompts }, stats);
     },
     call: async (owner: ConversationOwner, input: {
       sessionId: string; directory: string; toolCallId: string;
