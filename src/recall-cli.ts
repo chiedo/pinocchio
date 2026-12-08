@@ -14,7 +14,7 @@ const DAY_MS = 86_400_000;
 const ARMS = {
   full: { env: {}, exclude: [] as string[], label: "auto recall + search tool" },
   "no-auto": { env: { PINOCCHIO_AUTO_RECALL: "off" }, exclude: [], label: "search tool only" },
-  none: { env: { PINOCCHIO_AUTO_RECALL: "off" }, exclude: ["pinocchio_memory_search", "pinocchio_memory_save"], label: "no memory" },
+  none: { env: { PINOCCHIO_AUTO_RECALL: "off" }, exclude: ["pinocchio_memory_search", "pinocchio_memory_save", "session_store_sql"], label: "no memory or session history" },
 } as const;
 type Arm = keyof typeof ARMS;
 
@@ -114,6 +114,7 @@ const EXAM_TEMPLATE = `# Personal Pinocchio recall exam. Each run is a fresh hea
 #
 # Two case styles:
 #  - Real facts: ask about something you told the agent in an earlier session.
+#    Skip facts written in agent profiles or instructions; every arm would pass them.
 #  - teach + prompt: session 1 states a fact (captured to memory), session 2 asks for it.
 #    {{nonce}} becomes a fresh random token per arm so old runs cannot leak answers.
 timeoutSeconds: 240

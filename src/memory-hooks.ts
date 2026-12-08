@@ -1,6 +1,6 @@
 import type { SessionHooks } from "@github/copilot-sdk";
 import { MemoryWorker } from "./memory-worker-client.js";
-import { CONTEXT_META, EXTENSION_MEMORY_SERVER, MEMORY_DEADLINE_MS, SAVE_TOOL, SEARCH_TOOL, ToolError } from "./memory-protocol.js";
+import { CONTEXT_META, EXTENSION_MEMORY_SERVER, EXTENSION_SEARCH_TOOL, MEMORY_DEADLINE_MS, SAVE_TOOL, SEARCH_TOOL, ToolError } from "./memory-protocol.js";
 import { conversationEnabled, recallConversation, redactConversation } from "./conversation-memory.js";
 import type { ConversationOwner } from "./conversation-memory.js";
 import { isRecallFollowup } from "./automatic-recall.js";
@@ -39,7 +39,7 @@ export function createMemoryHooks(configRoot: string, onPrompt?: (input: {
           if (additionalContext) return { additionalContext };
         } catch {
           process.stderr.write("Pinocchio: CONVERSATION_RECALL_UNAVAILABLE\n");
-          return { additionalContext: "Pinocchio automatic conversation recall is unavailable. Tell the user; do not claim to remember an earlier conversation." };
+          return { additionalContext: `Pinocchio automatic conversation recall failed or timed out. If earlier context matters, call ${EXTENSION_SEARCH_TOOL}; do not claim to remember anything you have not retrieved.` };
         }
       }
     },

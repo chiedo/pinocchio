@@ -120,7 +120,7 @@ Judge the sampled injections as helpful or noise.
 |---|---|
 | `full` | automatic recall + memory search tool |
 | `no-auto` | memory search tool only |
-| `none` | no memory |
+| `none` | no Pinocchio memory and no Copilot session history |
 
 ```sh
 npm run build
