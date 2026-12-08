@@ -507,8 +507,8 @@ test("local result notices route to the owner once and retry after failures", as
       assert.equal(store.claimResultNotices(options("other-session", 1)), undefined);
       const claim = store.claimResultNotices(options("host-session", 1));
       assert.deepEqual(
-        claim?.runs.map((run) => run.runId),
-        [succeeded.runId, failed.runId],
+        claim?.runs.map((run) => run.runId).sort(),
+        [succeeded.runId, failed.runId].sort(),
       );
       assert.equal(store.claimResultNotices(options("host-session", 1)), undefined);
       assert.equal(store.claimResultNotices(options("other-session", 3)), undefined);

@@ -3,7 +3,9 @@ import { basename } from "node:path";
 import { canonicalRepository, configRootPath, fingerprint, loadBinding } from "./binding-registry.js";
 import { createMemoryHooks } from "./memory-hooks.js";
 import { isRecord } from "./identity.js";
-import { captureConversation, conversationOwner, conversationOwnerForTask } from "./conversation-memory.js";
+import { captureConversation, conversationOwner, conversationOwnerForTask, redactConversation } from "./conversation-memory.js";
+import { recallSwitches, recordRecall } from "./recall-telemetry.js";
+import type { RecallOutcome, RecallStats } from "./recall-telemetry.js";
 import type { ConversationOwner } from "./conversation-memory.js";
 import { extensionSaveInputSchema, EXTENSION_SAVE_TOOL, EXTENSION_SEARCH_TOOL, SAVE_TOOL, SEARCH_TOOL, searchSchema, searchDescription, ToolError } from "./memory-protocol.js";
 import {
@@ -240,20 +242,53 @@ function releaseToolOwner(toolCallId: string) {
   pendingToolOwners.delete(toolCallId);
   pendingOwner.resolve(undefined);
 }
+const switches = recallSwitches();
 const context = createMemoryHooks(configRoot, async (input) => {
-  directory = input.workingDirectory;
-  await pending;
-  if (!session) return;
-  const owner = await ownerForSession(input.sessionId);
+  const startedAt = input.startedAt ?? performance.now();
+  const stats: RecallStats = {};
+  const timings = { queueMs: 0, ownerMs: 0, recallMs: 0 };
+  let agentName = "";
+  let outcome: RecallOutcome = "no_owner";
+  let recalled = "";
+  const log = () => {
+    if (!switches.telemetry) return;
+    const ms = (value: number) => Math.round(value * 10) / 10;
+    void recordRecall(configRoot, {
+      at: new Date().toISOString(), ...(switches.tag ? { tag: switches.tag } : {}), agent: agentName, outcome,
+      mode: stats.mode ?? "none", totalMs: ms(performance.now() - startedAt), startMs: ms(input.startMs ?? 0),
+      queueMs: ms(timings.queueMs), ownerMs: ms(timings.ownerMs), recallMs: ms(timings.recallMs),
+      snippets: stats.snippets ?? 0, injectedChars: recalled.length, records: stats.records ?? [],
+      prompt: redactConversation(input.prompt).slice(0, 160), previews: stats.previews ?? [],
+    });
+  };
+  let owner: ConversationOwner | undefined;
+  try {
+    directory = input.workingDirectory;
+    let mark = performance.now();
+    await pending;
+    timings.queueMs = performance.now() - mark;
+    if (!session) return;
+    mark = performance.now();
+    owner = await ownerForSession(input.sessionId);
+    if (!owner) { timings.ownerMs = performance.now() - mark; return; }
+    const current = await session.rpc.agent.getCurrent();
+    agentName = current.agent?.path
+      ? basename(current.agent.path, ".agent.md")
+      : current.agent?.name ?? "";
+    timings.ownerMs = performance.now() - mark;
+    activateJobsOwner(owner, agentName);
+    mark = performance.now();
+    outcome = "error";
+    recalled = switches.autoRecall
+      ? await context.recall(owner, {
+        sessionId: input.sessionId, directory: input.workingDirectory, prompt: input.prompt,
+      }, stats)
+      : "";
+    timings.recallMs = performance.now() - mark;
+    outcome = !switches.autoRecall ? "disabled" : stats.mode === undefined ? "skipped"
+      : stats.snippets ? "injected" : "empty";
+  } finally { log(); }
   if (!owner) return;
-  const current = await session.rpc.agent.getCurrent();
-  const agentName = current.agent?.path
-    ? basename(current.agent.path, ".agent.md")
-    : current.agent?.name ?? "";
-  activateJobsOwner(owner, agentName);
-  const recalled = await context.recall(owner, {
-    sessionId: input.sessionId, directory: input.workingDirectory, prompt: input.prompt,
-  });
   const inventoryVersion = jobsStore.inventoryVersion(owner.reference.bindingId);
   const inventory = inventoryVersion !== jobsInventoryVersion
     ? localJobs?.inventoryContext(owner.reference) ?? ""
@@ -697,6 +732,7 @@ for (const role of ["user", "assistant"] as const) {
       awaitingNoticeReply = cloudNotice ? "cloud" : localNotice ? "local" : undefined;
       if (skipNextAssistantCapture) return;
     }
+    if (!switches.capture) return;
     if (queued >= 32) {
       captureFailure = true; process.stderr.write("Pinocchio: CONVERSATION_QUEUE_FULL\n"); return;
     }
