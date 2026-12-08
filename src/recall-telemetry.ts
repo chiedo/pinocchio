@@ -2,7 +2,7 @@ import { constants } from "node:fs";
 import { mkdir, open, readFile, rename, stat } from "node:fs/promises";
 import { join } from "node:path";
 
-// Local-only, best-effort timing log used to judge whether automatic recall earns its latency.
+// Local-only, best-effort timing log for judging whether automatic recall earns its latency.
 export const RECALL_TELEMETRY_MAX_BYTES = 5 * 1024 * 1024;
 
 export type RecallOutcome = "injected" | "empty" | "skipped" | "disabled" | "no_owner" | "error";
