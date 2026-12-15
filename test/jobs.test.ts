@@ -272,11 +272,12 @@ test("local jobs preview, publish and run through the native task API", async ()
       originRoot: agents,
       scope: { kind: "global" },
     });
-    let taskStatus: "running" | "idle" | "completed" = "running";
+    let taskStatus: "running" | "idle" | "completed" | "failed" = "running";
     let taskId = 0;
     let currentTaskId = "";
     let taskResult: string | undefined;
     let taskLatestResponse: string | undefined;
+    let lastPrompt = "";
     let sourceCalls = 0;
     let sourceShouldFail = false;
     const resolveSource = async (locator: string): Promise<ResolvedRepositoryJob> => {
@@ -317,7 +318,8 @@ test("local jobs preview, publish and run through the native task API", async ()
           }),
         },
         tasks: {
-          startAgent: async () => {
+          startAgent: async ({ prompt }: { prompt: string }) => {
+            lastPrompt = prompt;
             currentTaskId = `native-task-${++taskId}`;
             return { agentId: currentTaskId };
           },
@@ -401,6 +403,35 @@ test("local jobs preview, publish and run through the native task API", async ()
       if (emptyIdleLatest.status !== "ready") throw new Error("LOCAL_RESULT_MISSING");
       assert.equal(emptyIdleLatest.outcome, "failed");
       assert.equal(emptyIdleLatest.errorCode, "REQUIRED_OUTPUT_MISSING");
+
+      taskStatus = "completed";
+      taskResult = " \nPINOCCHIO_LOCAL_JOB_NOOP\n ";
+      const noop = await local.run(reference, "daily-summary");
+      await local.reconcile(noop!.runtimeTaskId);
+      const savedNoop = store.getRun(noop!.runId);
+      assert.equal(savedNoop?.status, "succeeded");
+      assert.equal(savedNoop?.result, "PINOCCHIO_LOCAL_JOB_NOOP");
+      assert.ok(savedNoop?.readAt);
+      assert.equal(local.claimResultNotices(reference), undefined);
+      assert.equal(store.unreadRuns(reference.bindingId).length, 0);
+
+      taskResult = "PINOCCHIO_LOCAL_JOB_NOOP\nAdditional information";
+      const report = await local.run(reference, "daily-summary");
+      assert.match(lastPrompt, /Completed from an idle agent turn\./);
+      assert.doesNotMatch(lastPrompt, /PINOCCHIO_LOCAL_JOB_NOOP/);
+      await local.reconcile(report!.runtimeTaskId);
+      const notice = local.claimResultNotices(reference);
+      assert.deepEqual(notice?.runs.map((run) => run.runId), [report!.runId]);
+      local.completeResultNotices(notice!);
+
+      taskStatus = "failed";
+      taskResult = "PINOCCHIO_LOCAL_JOB_NOOP";
+      const failedNoop = await local.run(reference, "daily-summary");
+      await local.reconcile(failedNoop!.runtimeTaskId);
+      const failureNotice = local.claimResultNotices(reference);
+      assert.deepEqual(failureNotice?.runs.map((run) => run.runId), [failedNoop!.runId]);
+      assert.equal(failureNotice?.runs[0]?.status, "failed");
+      local.completeResultNotices(failureNotice!);
 
       const manualPreview = await local.preview(reference, {
         definition:
