@@ -43,6 +43,15 @@ the jobs inventory shows the failure until delivery succeeds. Automatic
 delivery covers runs from the last 24 hours and never reruns a job; older
 unread results stay available through `pinocchio_jobs`.
 
+For quiet polling, explicitly instruct a job to return exactly
+`PINOCCHIO_LOCAL_JOB_NOOP` as its entire final response when there is nothing to
+report. Whitespace around the marker is allowed. A successful run with this
+response is saved in history but is not delivered or shown as unread. Any
+other response is delivered normally; failures, cancellations, and missing
+output are never suppressed. The marker is reserved for local jobs and should
+not be used as an ordinary report. No-op runs do not replace the previous
+non-no-op checkpoint. This works for inline and repository-backed job prompts.
+
 ## Preview and publish
 
 An enrolled agent uses the unified `pinocchio_jobs` tool with

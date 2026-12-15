@@ -22,6 +22,7 @@ const LOCAL_RESULT_NOTICE_HOST_GRACE_MS = 2 * 60_000;
 const LOCAL_RESULT_NOTICE_MAXIMUM_AGE_MS = 24 * 60 * 60_000;
 const LOCAL_RESULT_NOTICE_LIMIT = 5;
 const LOCAL_RESULT_NOTICE_CONTENT_LIMIT = 48 * 1024;
+const LOCAL_JOB_NOOP = "PINOCCHIO_LOCAL_JOB_NOOP";
 
 export interface LocalResultNotice extends ResultNoticeClaim {
   prompt: string;
@@ -758,8 +759,7 @@ export class LocalJobs {
         });
       }
 
-      const checkpoint = this.store.history(job.uid).find((item) =>
-        item.runId !== run.runId && item.status === "succeeded" && item.result);
+      const checkpoint = this.store.latestCheckpoint(job.uid, LOCAL_JOB_NOOP);
       const started = await this.session.rpc.tasks.startAgent({
         agentType: job.ownerAgent,
         name: `job-${job.slug}`,
@@ -816,10 +816,16 @@ export class LocalJobs {
     const timeout = this.timeouts.get(current.runId);
     if (timeout) clearTimeout(timeout);
     this.timeouts.delete(current.runId);
+    const silentNoop = status === "succeeded" &&
+      result?.trim() === LOCAL_JOB_NOOP;
+    const completedAt = new Date().toISOString();
     return this.store.updateRun(current.runId, {
       status,
-      completedAt: new Date().toISOString(),
-      ...(result === undefined ? {} : { result: result.slice(0, 256 * 1024) }),
+      completedAt,
+      ...(result === undefined ? {} : {
+        result: silentNoop ? LOCAL_JOB_NOOP : result.slice(0, 256 * 1024),
+      }),
+      ...(silentNoop ? { readAt: completedAt } : {}),
       ...(errorCode ? { errorCode } : {}),
     });
   }

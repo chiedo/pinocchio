@@ -526,6 +526,16 @@ export class JobsStore {
     return rows.map(runFromRow);
   }
 
+  latestCheckpoint(jobUid: string, excludedResult: string) {
+    const row = this.database.prepare(`
+      SELECT * FROM job_runs
+      WHERE job_uid=? AND status='succeeded' AND result IS NOT NULL
+        AND result<>'' AND result<>?
+      ORDER BY started_at DESC, rowid DESC LIMIT 1
+    `).get(jobUid, excludedResult) as RunRow | undefined;
+    return row ? runFromRow(row) : undefined;
+  }
+
   activeRuns(hostSessionId: string) {
     const rows = this.database.prepare(`
       SELECT * FROM job_runs
