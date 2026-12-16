@@ -10,6 +10,7 @@ import { MemoryWorker } from "./memory-worker-client.js";
 import { isRecord } from "./identity.js";
 import { recentConversationWindow } from "./memory-query.js";
 import { automaticRecallQuery } from "./automatic-recall.js";
+import type { RecallStats } from "./recall-telemetry.js";
 
 export const conversationSettingsSchema = z.object({ enabled: z.boolean() }).strict();
 export async function conversationEnabled(reference: BindingReference) {
@@ -104,7 +105,7 @@ export async function conversationOwnerForTask(
 
 export async function recallConversation(worker: MemoryWorker, owner: ConversationOwner, input: {
   sessionId: string; directory: string; prompt: string; previousPrompts?: readonly string[];
-}) {
+}, stats?: RecallStats) {
   if (!await conversationEnabled(owner.reference)) return "";
   const recent = recentConversationWindow(input.prompt);
   const query = automaticRecallQuery(redactConversation(input.prompt),
@@ -112,6 +113,7 @@ export async function recallConversation(worker: MemoryWorker, owner: Conversati
   if (!recent && !query) return "";
   const args = recent ? { mode: "recent", ...recent }
     : { query, mode: "topic" };
+  if (stats) stats.mode = recent ? "recent" : "topic";
   const deadline = Date.now() + 1000;
   const ticket = await worker.call({
     action: "ticket", configRoot: owner.reference.configRoot, root: input.sessionId, recipient: input.sessionId,
@@ -120,6 +122,12 @@ export async function recallConversation(worker: MemoryWorker, owner: Conversati
   const result = await worker.call({ action: "tool", reference: owner.reference, server: owner.server,
     tool: SEARCH_TOOL, arguments: args, ticket, conversation: true, conversationSession: input.sessionId }, deadline);
   if (!isRecord(result) || !Array.isArray(result.snippets)) throw new ToolError("CONVERSATION_RECALL_FAILED");
+  if (stats) {
+    const snippets = result.snippets.filter(isRecord);
+    stats.snippets = snippets.length;
+    stats.records = snippets.map((snippet) => String(snippet.recordId ?? ""));
+    stats.previews = snippets.map((snippet) => String(snippet.content ?? "").slice(0, 120));
+  }
   if (result.snippets.length === 0) return recent && result.status === "no_match"
     ? `Pinocchio recent conversation recall: no retained captured messages in ${recent.since} to ${recent.before}. This does not prove no conversation happened; capture may have been paused, unavailable, or pruned.`
     : "";

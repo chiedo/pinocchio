@@ -22,7 +22,8 @@
     "semantic": "node --disable-warning=ExperimentalWarning dist/src/semantic-cli.js",
     "evaluate:live": "node dist/test/support/live-evaluation.js",
     "evaluate:release": "node dist/src/evaluation-cli.js",
-    "test": "node scripts/run-test-suite.mjs"
+    "test": "node scripts/run-test-suite.mjs",
+    "recall": "node --disable-warning=ExperimentalWarning dist/src/recall-cli.js"
   },
   "dependencies": {
     "@github/copilot": "1.0.83",

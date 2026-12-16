@@ -95,3 +95,43 @@ Publish only aggregate JSON or a compact PR table. Never upload notes, vectors,
 raw transcripts, credentials or synthetic workspace/session directories.
 The runner removes its temporary workspace after collection. Keep the tracking
 issue blocked until both synthetic and live evidence actually pass.
+
+## Personal recall evaluation
+
+Release gates prove the plumbing works. These two local tools answer a different
+question: is automatic recall worth its delay **for you**?
+
+**1. Passive telemetry.** Each prompt appends one line to
+`$COPILOT_HOME/pinocchio/telemetry/recall.jsonl` (private, local, rotated at 5 MB):
+stage timings (worker start, capture-queue wait, recall search), outcome, and
+redacted excerpts of the prompt and injected snippets. Nothing leaves the machine.
+
+```sh
+npm run recall -- report                 # last 7 days, real use only
+npm run recall -- report --since 30d --agent chief-of-staff --samples 20
+```
+
+Judge the sampled injections as helpful or noise.
+
+**2. A/B memory exam.** Every case runs in a fresh headless `copilot -p` session
+(close and reopen the agent) across three arms:
+
+| Arm | What the agent has |
+|---|---|
+| `full` | automatic recall + memory search tool |
+| `no-auto` | memory search tool only |
+| `none` | no Pinocchio memory and no Copilot session history |
+
+```sh
+npm run build
+npm run recall -- exam --init            # writes ~/.pinocchio/recall-exam.yml
+npm run recall -- exam                   # paid model calls; ~1 min per case per arm
+```
+
+`teach` cases capture a fact in session 1 and ask for it in session 2, with a
+fresh `{{nonce}}` per arm. Ask sessions run with capture off so the exam does not
+pollute memory. `full` vs `none` shows whether memory helps; `full` vs `no-auto`
+shows whether *automatic* recall beats on-demand search.
+
+Runtime switches (read at extension start): `PINOCCHIO_AUTO_RECALL=off`,
+`PINOCCHIO_CAPTURE=off`, `PINOCCHIO_TELEMETRY=off`, `PINOCCHIO_TELEMETRY_TAG=<label>`.
